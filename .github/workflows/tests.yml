@@ -21,11 +21,16 @@ on:
 permissions:
   contents: read
 
+# Runs on main and version tags are never cancelled; elsewhere the newest run
+# replaces the older ones.
 concurrency:
-  group: tests-${{ github.ref }}
-  # Cancel superseded pull-request runs, but never cancel a push run that is
-  # already recording results for main.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  RUST_BACKTRACE: "1"
 
 jobs:
   rust:
@@ -35,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-2025]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,22 +63,22 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Check shell script syntax
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: bash -n scripts/*.sh benchmarks/*.sh
 
       - name: Verify stats, comparison histogram, and architecture
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           scripts/gen-stats.sh --check
           scripts/gen-architecture.sh --check
           benchmarks/bench_evolve.sh --self-test
 
       - name: Check documentation
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
       - name: Build release binary
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-24.04'
         run: cargo build --release --locked --bin evolve
 
   # The arm64 macos-latest pool is chronically oversubscribed, so runs time out
@@ -112,7 +117,7 @@ jobs:
 
   security:
     name: Security
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -141,7 +146,7 @@ jobs:
 
   secrets:
     name: Secrets
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -194,7 +199,7 @@ jobs:
 
   cpython-reference:
     name: CPython reference
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -215,3 +220,38 @@ jobs:
 
       - name: Reference-parity tests
         run: cargo test -p hermes-evolve-code --features cpython-reference --locked
+
+  all-checks:
+    name: All required checks pass
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: always()
+    needs: [rust, rust-macos, security, secrets, cpython-reference]
+    permissions: {}
+    steps:
+      - name: Verify every required job succeeded
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          RUST_MACOS_RESULT: ${{ needs.rust-macos.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          CPYTHON_REFERENCE_RESULT: ${{ needs.cpython-reference.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          report() {
+              local job="$1" result="${2:-missing}"
+              printf '%s: %s\n' "${job}" "${result}"
+              if [ "${result}" != "success" ]; then
+                  echo "::error::${job} did not succeed: ${result}"
+                  failed=1
+              fi
+          }
+          report "Rust" "${RUST_RESULT}"
+          report "Rust (macOS)" "${RUST_MACOS_RESULT}"
+          report "Security" "${SECURITY_RESULT}"
+          report "Secrets" "${SECRETS_RESULT}"
+          report "CPython reference" "${CPYTHON_REFERENCE_RESULT}"
+          if [ "${failed}" -ne 0 ]; then
+              exit 1
+          fi
