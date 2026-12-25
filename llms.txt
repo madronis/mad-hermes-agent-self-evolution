@@ -36,7 +36,7 @@ For live generator-computed tracked-tree totals (file, line, source-code line, a
 - **Consent and data boundary:** Building datasets from local session history requires explicit `--consent-sessions` or `--allow-session-data`. Secret filtering is not anonymization; private trajectories, raw session data, and credentials must not be published.
 - **Supply-chain CI gates:** 6 fail-closed CI gates (`cargo audit`, `cargo deny check`, `gitleaks`, CodeQL, OpenSSF Scorecard, and `zizmor`) run alongside the workspace test suite; 33 security-hardening commits are recorded in `docs/generated/stats.json`.
 - **Distroless container runtime:** The two-stage `Containerfile` builds with digest-pinned `rust:1.100-slim` and copies the verified `evolve` ELF binary into digest-pinned `gcr.io/distroless/cc-debian12:nonroot`, running as non-root UID/GID `65532:65532` with zero `.py`, `python3`, `pip`, or shell artifacts. The container image builds locally from `Containerfile` and is not published to a registry yet.
-- **Audit status:** No independent third-party security audit has been completed. Compiler lints, tests, verification instruments, and CI gates are reviewable evidence, not proof that vulnerabilities are absent. A repository-root `SECURITY.md` file is not yet present on `main`; use the GitHub security tab for security advisories.
+- **Audit status:** No independent third-party security audit has been completed. Compiler lints, tests, verification instruments, and CI gates are reviewable evidence, not proof that vulnerabilities are absent. Repository-root [`SECURITY.md`](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/SECURITY.md) documents supported versions, private GitHub Security Advisory reporting, trust boundaries, and artifact verification; report vulnerabilities through GitHub Security Advisories rather than public issues.
 
 ## Commit-pinned same-host benchmarks
 
@@ -53,11 +53,14 @@ Caveat: this capture predates the current upstream pin `f2f35d5e4248`, and no si
 
 ## Release and distribution status
 
-No signed `v0.1.0` tag, GitHub release, or registry package exists yet (no crates.io, Homebrew, Arch AUR, Nix flake, or GHCR package; workspace packages set `publish = false`). Build and verify locally from source with Cargo (`README.md`) or the checked-in `Containerfile`.
+`.github/workflows/release.yml` is configured for four targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`): `workflow_dispatch` runs a strict non-publishing dry-run, while a `v*.*.*` tag push validates tag/version binding and publishes archives, CycloneDX SBOMs, per-target and aggregate `SHA256SUMS`, keyless Cosign `.bundle` signatures, and SLSA build-provenance attestations.
+
+No signed `v0.1.0` tag, published binary release, or registry package exists yet (no crates.io, Homebrew, Arch AUR, Nix flake, or GHCR package; workspace packages set `publish = false`). Build and verify locally from source with Cargo (`README.md`) or the checked-in `Containerfile`.
 
 ## Canonical repository links
 
 - [README.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/README.md)
+- [SECURITY.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/SECURITY.md)
 - [docs/generated/stats.json](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/generated/stats.json)
 - [docs/generated/upstream-baseline.json](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/generated/upstream-baseline.json)
 - [docs/BENCHMARKS.md](https://github.com/madronis/mad-hermes-agent-self-evolution/blob/main/docs/BENCHMARKS.md)

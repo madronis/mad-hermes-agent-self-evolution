@@ -149,6 +149,7 @@ data: [`docs/generated/stats.json`](docs/generated/stats.json); deterministic up
 | Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->93<!-- stats:end:parity_total --> audited rows: <!-- stats:begin:parity_verified -->92<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->0<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->1<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->0<!-- stats:end:parity_todo --> `todo` = <!-- stats:begin:parity_pct -->98.9<!-- stats:end:parity_pct -->% verified. |
 | Verification &amp; fixtures | <!-- stats:begin:verify_subcommands -->68<!-- stats:end:verify_subcommands --> `evolve verify` subcommands (58 unified upstream subcommands plus 10 standalone verification module entry points); <!-- stats:begin:manifest_fixtures -->31<!-- stats:end:manifest_fixtures --> SHA-256 frozen fixtures verified by `manifest_contracts`; <!-- stats:begin:tests_listed_human -->1,655<!-- stats:end:tests_listed_human --> Rust tests. |
 | Supply chain | `cargo audit`, `cargo deny check`, `gitleaks`, `CodeQL`, `Scorecard`, and `zizmor` provide fail-closed CI security gates. |
+| Release &amp; security | [`SECURITY.md`](SECURITY.md) documents reporting, trust boundaries, and artifact verification. [`.github/workflows/release.yml`](.github/workflows/release.yml) is configured for four targets with a non-publishing `workflow_dispatch` dry-run and tag-push-only signing and publication; no signed `v0.1.0` tag or binary release exists yet. |
 | Container | [`Containerfile`](Containerfile) uses `rust:1.100-slim` -> `gcr.io/distroless/cc-debian12:nonroot`, UID/GID `65532:65532`, and zero Python or shell artifacts in the runtime image. |
 | Benchmarks | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) records same-host Linux `x86_64` measurements at <!-- stats:begin:benchmark_measured_commit_short -->a14c81acb3b7<!-- stats:end:benchmark_measured_commit_short -->. |
 
@@ -433,6 +434,7 @@ supported interface and intentional differences.
 | [`PARITY.md`](PARITY.md) | Audited capability matrix, evidence, and intentional divergences. |
 | [`UPSTREAM.md`](UPSTREAM.md) | Upstream relationship, tracked deltas, and disposition notes. |
 | [`SYNC_STATE`](SYNC_STATE) | Recorded upstream repository, revision, and comparison base. |
+| [`SECURITY.md`](SECURITY.md) | Vulnerability reporting, trust boundaries, CI gates, and release artifact verification. |
 | [`NOTICE`](NOTICE) | Preserved notices for mirrored material. |
 | [`UPSTREAM_ATTRIBUTION.md`](UPSTREAM_ATTRIBUTION.md) | Detailed provenance and attribution for mirrored content. |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Workspace modules, dependencies, and trust boundaries. |
