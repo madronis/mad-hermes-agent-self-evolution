@@ -442,6 +442,10 @@ const O_NOFOLLOW: Option<i32> = Some(0x0100);
 const O_NOFOLLOW: Option<i32> = None;
 
 /// Apply the platform no-follow flag to an open, failing closed when unknown.
+///
+/// Windows has no failing branch because the reparse-point flag is always
+/// available, so the return type keeps one signature across every target.
+#[cfg_attr(windows, allow(clippy::unnecessary_wraps))]
 pub(crate) fn apply_no_follow(options: &mut OpenOptions) -> std::io::Result<()> {
     #[cfg(unix)]
     {

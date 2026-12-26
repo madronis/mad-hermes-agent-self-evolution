@@ -29,9 +29,10 @@ use crate::pyjson;
 use crate::session_import::contains_primary_secret;
 use crate::util::{
     MAX_FILE_BYTES, MAX_SKILL_BYTES, byte_prefix, char_count, char_prefix, is_directory_no_symlink,
-    is_regular_file_no_symlink, is_truthy, json_usize, prefix_string, python_str_value,
-    read_bounded_bytes, read_bounded_string, read_dir_entries_bounded, strip_control_characters,
-    within_depth,
+    is_regular_file_no_symlink, is_regular_file_no_untrusted_symlink,
+    is_regular_file_no_untrusted_symlink_with, is_truthy, json_usize, prefix_string,
+    python_str_value, read_bounded_bytes, read_bounded_string, read_dir_entries_bounded,
+    strip_control_characters, within_depth,
 };
 
 pub use crate::session_import::{
@@ -542,6 +543,51 @@ pub fn parse_copilot_events(
     pairs
 }
 
+/// Resolves a verified SQLite leaf beneath a canonical, symlink-free parent.
+///
+/// The original path must first be a regular non-symlink file whose existing
+/// ancestors are trusted by the supplied predicate. The parent directory is
+/// then canonicalized, which resolves the root-owned macOS `/var`, `/tmp`, and
+/// `/etc` links, and the joined leaf is re-checked as a regular non-symlink
+/// file before SQLite opens it with `SQLITE_OPEN_NOFOLLOW`.
+fn resolve_sqlite_nofollow_path(path: &Path) -> Option<PathBuf> {
+    resolve_sqlite_nofollow_path_with(path, hermes_evolve_core::fs::is_trusted_os_symlink)
+}
+
+/// Trust-injectable form of [`resolve_sqlite_nofollow_path`] for unit tests.
+fn resolve_sqlite_nofollow_path_with(
+    path: &Path,
+    is_trusted: impl Fn(&Path, bool) -> bool,
+) -> Option<PathBuf> {
+    if !is_regular_file_no_untrusted_symlink_with(path, is_trusted) {
+        return None;
+    }
+    let file_name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let canonical_parent = fs::canonicalize(parent).ok()?;
+    if !is_directory_no_symlink(&canonical_parent) {
+        return None;
+    }
+    let open_path = canonical_parent.join(file_name);
+    let resolved = fs::symlink_metadata(&open_path).ok()?;
+    let resolved_type = resolved.file_type();
+    if resolved_type.is_symlink() || !resolved_type.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let original = fs::symlink_metadata(path).ok()?;
+        if original.dev() != resolved.dev() || original.ino() != resolved.ino() {
+            return None;
+        }
+    }
+    Some(open_path)
+}
+
 /// Imports conversations from Hermes Agent session history.
 #[derive(Debug, Clone)]
 pub struct HermesSessionImporter {
@@ -617,7 +663,7 @@ impl HermesSessionImporter {
     /// Reads user/assistant pairs, newest sessions first.
     pub fn extract_messages(&self, limit: usize) -> Vec<SessionMessage> {
         let db_path = self.state_db_path();
-        if is_regular_file_no_symlink(&db_path) {
+        if is_regular_file_no_untrusted_symlink(&db_path) {
             return self.extract_from_state_db(&db_path, limit);
         }
         if self.state_db.is_some() && self.session_dir.is_none() {
@@ -630,22 +676,39 @@ impl HermesSessionImporter {
     }
 
     /// Reads pairs from the SQLite store read-only; errors yield no messages.
+    ///
+    /// The leaf and every existing ancestor are verified before the open and
+    /// again afterwards through the shared trusted-symlink walker, so only the
+    /// root-owned macOS operating-system links `/var`, `/tmp`, and `/etc` may
+    /// appear as strict ancestors. The verified parent is canonicalized after
+    /// the walk, which resolves those trusted links, and the leaf is opened
+    /// with `SQLITE_OPEN_NOFOLLOW`; SQLite therefore sees a symlink-free parent
+    /// while the kernel still refuses a leaf swapped for a symlink.
     pub fn extract_from_state_db(&self, db_path: &Path, limit: usize) -> Vec<SessionMessage> {
-        if !is_regular_file_no_symlink(db_path) {
+        let Some(open_path) = resolve_sqlite_nofollow_path(db_path) else {
             return Vec::new();
+        };
+        let messages = self
+            .extract_from_state_db_inner(&open_path, limit)
+            .unwrap_or_default();
+        if is_regular_file_no_untrusted_symlink(db_path) && is_regular_file_no_symlink(&open_path) {
+            messages
+        } else {
+            Vec::new()
         }
-        self.extract_from_state_db_inner(db_path, limit)
-            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn extract_from_state_db_inner(
         &self,
-        db_path: &Path,
+        open_path: &Path,
         limit: usize,
     ) -> rusqlite::Result<Vec<SessionMessage>> {
         let conn = Connection::open_with_flags(
-            db_path,
+            open_path,
+            // The parent is canonical, so the no-follow flag still refuses a
+            // leaf symlink swapped in after resolution without rejecting the
+            // trusted macOS operating-system ancestor links.
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -2006,8 +2069,9 @@ pub fn source_report(
                 ));
             }
             "hermes" => {
-                let available = is_regular_file_no_symlink(&importers.hermes.state_db_path())
-                    || is_directory_no_symlink(&importers.hermes.legacy_dir());
+                let available =
+                    is_regular_file_no_untrusted_symlink(&importers.hermes.state_db_path())
+                        || is_directory_no_symlink(&importers.hermes.legacy_dir());
                 let messages = importers.hermes.extract_messages(0);
                 rows.push(build_source_row(
                     "hermes", available, &messages, skill_name, skill_text, None,
@@ -2069,4 +2133,50 @@ pub fn load_skill_text(skill_name: &str, skills_dir: Option<&Path>) -> Result<(S
         "Skill '{skill_name}' not found in {}",
         skills_dir.display()
     )))
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use super::{resolve_sqlite_nofollow_path, resolve_sqlite_nofollow_path_with};
+
+    #[test]
+    fn sqlite_nofollow_resolution_requires_trusted_ancestors_and_a_regular_leaf() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let actual = root.join("actual");
+        fs::create_dir(&actual).unwrap();
+        let db_path = actual.join("state.db");
+        fs::write(&db_path, b"sqlite placeholder").unwrap();
+        let linked = root.join("linked");
+        symlink("actual", &linked).unwrap();
+        let linked_db = linked.join("state.db");
+        let trusted = |path: &Path, is_leaf: bool| {
+            (path == linked.as_path() && !is_leaf)
+                || hermes_evolve_core::fs::is_trusted_os_symlink(path, is_leaf)
+        };
+
+        assert_eq!(
+            resolve_sqlite_nofollow_path(&db_path),
+            Some(fs::canonicalize(&db_path).unwrap())
+        );
+        assert_eq!(
+            resolve_sqlite_nofollow_path_with(&linked_db, trusted),
+            Some(fs::canonicalize(&db_path).unwrap())
+        );
+        assert_eq!(resolve_sqlite_nofollow_path(&linked_db), None);
+
+        let leaf_dir = root.join("leaf");
+        fs::create_dir(&leaf_dir).unwrap();
+        let symlinked_state_db = leaf_dir.join("state.db");
+        symlink(&db_path, &symlinked_state_db).unwrap();
+        assert_eq!(
+            resolve_sqlite_nofollow_path_with(&symlinked_state_db, |_, _| true),
+            None
+        );
+    }
 }

@@ -220,6 +220,30 @@ pub(crate) fn is_regular_file_no_symlink(path: &Path) -> bool {
     })
 }
 
+/// Reports whether `path` is a regular file whose existing ancestors contain
+/// no untrusted symbolic link.
+///
+/// The leaf is checked without following a link, and every existing ancestor
+/// is walked through [`reject_symlink_components`], so the root-owned macOS
+/// operating-system links `/var`, `/tmp`, and `/etc` are accepted as strict
+/// ancestors while a leaf link or a user-planted ancestor link is refused.
+pub(crate) fn is_regular_file_no_untrusted_symlink(path: &Path) -> bool {
+    is_regular_file_no_untrusted_symlink_with(path, hermes_evolve_core::fs::is_trusted_os_symlink)
+}
+
+/// Reports whether `path` is a regular file whose existing ancestors contain
+/// no symbolic link rejected by the supplied trust predicate.
+///
+/// This is the explicit-trust form used when a caller must model the macOS
+/// operating-system ancestor links, including unit tests; production callers
+/// use [`is_regular_file_no_untrusted_symlink`].
+pub(crate) fn is_regular_file_no_untrusted_symlink_with(
+    path: &Path,
+    is_trusted: impl Fn(&Path, bool) -> bool,
+) -> bool {
+    is_regular_file_no_symlink(path) && reject_symlink_components_with(path, is_trusted).is_ok()
+}
+
 /// Directory entry ordered by file name for deterministic bounded discovery.
 struct RetainedDirEntry {
     key: std::ffi::OsString,
