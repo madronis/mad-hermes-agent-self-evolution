@@ -19,7 +19,8 @@ use serde_json::{Map, Value};
 
 use crate::util::{
     SAVED_TASK_LIMIT, char_count, i64_to_f64, is_directory_no_symlink, json_f64, open_bounded_file,
-    prefix_string, read_dir_entries_bounded, round_decimals, u64_like, within_depth,
+    prefix_string, read_dir_entries_bounded, round_decimals, strip_control_characters, u64_like,
+    within_depth,
 };
 
 // ── Message representation ────────────────────────────────────────────────
@@ -169,7 +170,7 @@ impl SessionMessage {
 
 // ── Secrets and redaction ─────────────────────────────────────────────────
 
-const EXTRA_SECRET_SOURCE: &str = r#"(?i)(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}|\b[a-z][a-z0-9+.-]{1,15}://[^\s/:@]+:[^\s/@]+@|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----|\bAIza[0-9A-Za-z_-]{30,}|\bglpat-[0-9A-Za-z_-]{16,}|\bhf_[A-Za-z0-9]{30,}|\b(?:sk|rk)_live_[0-9A-Za-z]{16,}|\bxox[aprs]-[0-9A-Za-z-]{10,}|\bnpm_[A-Za-z0-9]{30,}|\bapi[_-]?key["']?\s*[=:]\s*["']?[A-Za-z0-9_-]{12,})"#;
+const EXTRA_SECRET_SOURCE: &str = r#"(?i)(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}|\b[a-z][a-z0-9+.-]{1,15}://[^\s/:@]+:[^\s/@]+@|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY(?:\s+BLOCK)?-----|\bAIza[0-9A-Za-z_-]{30,}|(?-i:\bASIA[0-9A-Z]{16}\b)|(?-i:\bgh[sr]_[A-Za-z0-9]{20,})|\bglpat-[0-9A-Za-z_-]{16,}|\bhf_[A-Za-z0-9]{30,}|\b(?:sk|rk)_live_[0-9A-Za-z]{16,}|\bxox[aceprs]-[0-9A-Za-z-]{10,}|\bnpm_[A-Za-z0-9]{30,}|\bapi[_-]?key["']?\s*[=:]\s*["']?[A-Za-z0-9+/=_-]{12,})"#;
 
 struct RedactionPatterns {
     extra_secret: Regex,
@@ -178,32 +179,45 @@ struct RedactionPatterns {
 }
 
 impl RedactionPatterns {
-    fn compile() -> Result<Self, regex::Error> {
+    fn compile() -> std::result::Result<Self, regex::Error> {
         Ok(Self {
             extra_secret: Regex::new(EXTRA_SECRET_SOURCE)?,
-            home_path: Regex::new(r#"(?i)(?:/home/|/Users/|[A-Za-z]:\\Users\\)[^/\\\s'"`]+"#)?,
+            home_path: Regex::new(
+                r#"(?i)(?:/home/|/Users/|[A-Za-z]:[/\\]+Users[/\\]+)[^/\\\s'"`]+"#,
+            )?,
             email: Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")?,
         })
     }
 }
 
-fn redaction_patterns() -> Option<&'static RedactionPatterns> {
-    static PATTERNS: OnceLock<Option<RedactionPatterns>> = OnceLock::new();
-    PATTERNS
-        .get_or_init(|| RedactionPatterns::compile().ok())
-        .as_ref()
+/// Compiled redaction patterns, compiled once.
+///
+/// A compilation failure is returned rather than silently disabling
+/// redaction, so callers can fail closed.
+fn redaction_patterns() -> std::result::Result<&'static RedactionPatterns, &'static regex::Error> {
+    static PATTERNS: OnceLock<std::result::Result<RedactionPatterns, regex::Error>> =
+        OnceLock::new();
+    PATTERNS.get_or_init(RedactionPatterns::compile).as_ref()
 }
 
 /// Reports whether `text` contains a secret format not covered by the primary
 /// importer pattern set.
+///
+/// An unavailable pattern set is treated as a match (fail closed).
 pub fn contains_extra_secret(text: &str) -> bool {
-    redaction_patterns().is_some_and(|patterns| patterns.extra_secret.is_match(text))
+    match redaction_patterns() {
+        Ok(patterns) => patterns.extra_secret.is_match(text),
+        Err(_) => true,
+    }
 }
 
 /// Redacts user home directories and e-mail addresses from persisted text.
+///
+/// If the pattern set cannot be compiled the whole text is redacted instead of
+/// returned unchanged.
 pub fn scrub_for_dataset(text: &str) -> String {
-    let Some(patterns) = redaction_patterns() else {
-        return text.to_owned();
+    let Ok(patterns) = redaction_patterns() else {
+        return "<redacted>".to_owned();
     };
     let home_redacted = patterns.home_path.replace_all(text, "~");
     let email_redacted = patterns.email.replace_all(&home_redacted, "<email>");
@@ -293,9 +307,10 @@ pub fn provenance_record(msg: &SessionMessage, reason: &str, score: f64) -> Valu
     Value::Object(record)
 }
 
-/// Redacts a raw prompt, then truncates to the saved 2,000-code-point window.
+/// Normalizes and redacts a raw prompt, then truncates to the saved 2,000-code-point window.
 pub fn saved_task(text: &str) -> String {
-    prefix_string(&scrub_for_dataset(text), SAVED_TASK_LIMIT)
+    let cleaned = strip_control_characters(text);
+    prefix_string(&scrub_for_dataset(cleaned.trim()), SAVED_TASK_LIMIT)
 }
 
 // ── Ranking ───────────────────────────────────────────────────────────────
@@ -753,16 +768,25 @@ where
     };
     let mut raw = Vec::new();
     while let Ok(Some(valid)) = read_line_capped(&mut reader, &mut raw, MAX_LINE_BYTES) {
-        if !valid || raw.iter().all(u8::is_ascii_whitespace) {
+        if !valid {
+            // An oversized record hides a potential turn boundary; close the
+            // open turn so a later reply cannot be attached across it.
+            flush_project_turn(&mut state, path, project, is_secret, &mut pairs);
+            continue;
+        }
+        if raw.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let Ok(line) = std::str::from_utf8(&raw) else {
+            flush_project_turn(&mut state, path, project, is_secret, &mut pairs);
             continue;
         };
         let Ok(record_value) = serde_json::from_str::<Value>(line) else {
+            flush_project_turn(&mut state, path, project, is_secret, &mut pairs);
             continue;
         };
         let Some(record) = record_value.as_object() else {
+            flush_project_turn(&mut state, path, project, is_secret, &mut pairs);
             continue;
         };
         if record
@@ -863,7 +887,7 @@ impl SecretPatterns {
     fn compile() -> Result<Self, regex::Error> {
         Ok(Self {
             simple: Regex::new(
-                r#"(?i)(sk-ant-api\S+|sk-or-v1-\S+|sk-\S{20,}|authorization["']?\s*:\s*["']?(?:bearer|basic)\s+\S+|github_pat_\S+|gho_\S+|ghp_\S+|ghu_\S+|xoxb-\S+|xapp-\S+|ntn_\S+|AKIA[0-9A-Z]{16}|Bearer\s+\S{20,}|-----BEGIN\s+(RSA\s+)?PRIVATE\sKEY-----|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|SLACK_BOT_TOKEN|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|DATABASE_URL|\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)\s*[=:]\s*\S+|\btoken\s*[=:]\s*\S{10,})"#,
+                r#"(?i)(sk-ant-api\S+|sk-or-v1-\S+|sk-\S{20,}|authorization["']?\s*:\s*["']?(?:bearer|basic)\s+\S+|github_pat_\S+|gh[sr]_\S+|gho_\S+|ghp_\S+|ghu_\S+|xox[abceprs]-\S+|xapp-\S+|ntn_\S+|(?-i:ASIA[0-9A-Z]{16})|AKIA[0-9A-Z]{16}|Bearer\s+\S{20,}|-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY(?:\s+BLOCK)?-----|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|SLACK_BOT_TOKEN|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|DATABASE_URL|\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)\s*[=:]\s*\S+|\btoken\s*[=:]\s*\S{10,})"#,
             )?,
             assignment_prefix: Regex::new(
                 r#"(?i)\b(?:password|secret|client[_-]?secret|(?:access|refresh|auth|id)[_-]?token)\\*["']\s*[=:]\s*"#,
@@ -873,11 +897,13 @@ impl SecretPatterns {
     }
 }
 
-fn secret_patterns() -> Option<&'static SecretPatterns> {
-    static PATTERNS: OnceLock<Option<SecretPatterns>> = OnceLock::new();
-    PATTERNS
-        .get_or_init(|| SecretPatterns::compile().ok())
-        .as_ref()
+/// Compiled primary secret patterns.
+///
+/// A compilation failure is returned so callers can fail closed instead of
+/// reporting that no secret exists.
+fn secret_patterns() -> std::result::Result<&'static SecretPatterns, &'static regex::Error> {
+    static PATTERNS: OnceLock<std::result::Result<SecretPatterns, regex::Error>> = OnceLock::new();
+    PATTERNS.get_or_init(SecretPatterns::compile).as_ref()
 }
 
 fn assignment_lookahead_blocks(text: &str, pos: usize) -> bool {
@@ -1019,10 +1045,11 @@ fn quoted_key_alternative_a(text: &str, pos: usize) -> bool {
 
 /// Reports whether text matches the primary secret pattern set, including
 /// quoted and JSON-escaped credential assignments. Extra formats are checked by
-/// [`contains_extra_secret`].
+/// [`contains_extra_secret`]. An unavailable pattern set is treated as a match
+/// (fail closed).
 pub fn contains_primary_secret(text: &str) -> bool {
-    let Some(patterns) = secret_patterns() else {
-        return false;
+    let Ok(patterns) = secret_patterns() else {
+        return true;
     };
     if patterns.simple.is_match(text) {
         return true;
