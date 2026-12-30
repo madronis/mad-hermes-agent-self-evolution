@@ -485,6 +485,75 @@ fn http_client_sends_stripped_openai_model_on_the_wire() {
 }
 
 #[test]
+fn http_client_sends_mapped_reasoning_effort_for_kimi_k3() {
+    let server = TestServer::start(vec![Reply::success()]);
+    let binding = binding(&server.base_url, None, None);
+    let client = HttpLlmClient::from_binding(&binding).expect("HTTP client");
+    let request = LlmRequest::new(
+        "openai/moonshotai/Kimi-K3.1-Pro",
+        vec![ChatMessage::user("bounded input")],
+    )
+    .with_reasoning_effort("medium");
+
+    client.complete(&request).expect("completion response");
+
+    let requests = server.finish();
+    let json = request_json(&requests[0]);
+    assert_eq!(json["model"], "moonshotai/Kimi-K3.1-Pro");
+    assert_eq!(json["reasoning_effort"], "high");
+}
+
+#[test]
+fn http_client_maps_null_content_and_reasoning_usage() {
+    // A thinking model that hits the output limit returns null content beside
+    // its reasoning text and reports which tokens were cached or spent on
+    // reasoning. The payload parses, and the finish reason surfaces the
+    // truncation as a typed error.
+    let body = r#"{
+        "model": "served/reasoning",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "weighing the options"
+            },
+            "finish_reason": "length"
+        }],
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 48,
+            "total_tokens": 168,
+            "prompt_tokens_details": {"cached_tokens": 96},
+            "completion_tokens_details": {"reasoning_tokens": 40}
+        }
+    }"#;
+    let server = TestServer::start(vec![Reply::new(200, body.as_bytes().to_vec())]);
+    let binding = binding(&server.base_url, None, None);
+    let client = HttpLlmClient::from_binding(&binding).expect("HTTP client");
+
+    let response = client
+        .complete(&request())
+        .expect("null-content completion");
+
+    assert_eq!(response.text, "");
+    assert_eq!(
+        response.reasoning_content.as_deref(),
+        Some("weighing the options")
+    );
+    assert_eq!(response.provider_finish_reason.as_deref(), Some("length"));
+    assert_eq!(response.usage.prompt_tokens, 120);
+    assert_eq!(response.usage.completion_tokens, 48);
+    assert_eq!(response.usage.total_tokens, 168);
+    assert_eq!(response.usage.cached_tokens, Some(96));
+    assert_eq!(response.usage.reasoning_tokens, Some(40));
+    assert!(matches!(
+        response.check_complete(),
+        Err(LmError::IncompleteGeneration)
+    ));
+    server.finish();
+}
+
+#[test]
 fn http_client_times_out() {
     let server = TestServer::start(vec![
         Reply::success().with_delay(Duration::from_millis(200)),

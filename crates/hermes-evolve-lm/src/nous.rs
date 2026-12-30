@@ -12,7 +12,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::client::ChatMessage;
 use crate::error::{LmError, Result};
-use crate::roles::SecretKey;
+use crate::roles::{SecretKey, model_slug};
 
 /// Supported route identifiers.
 pub const MODELS: [&str; 2] = ["anthropic/claude-opus-5.5", "openai/gpt-6.3-astra"];
@@ -59,6 +59,36 @@ pub fn validate_num_predict(value: u32) -> Result<u32> {
         Err(invalid(format!(
             "num_predict must be an integer from 1 to {MAX_NUM_PREDICT}"
         )))
+    }
+}
+
+fn is_kimi_k3_model(model: &str) -> bool {
+    let slug = model_slug(model);
+    for prefix in ["kimi-k31", "kimi-k3"] {
+        if let Some(rest) = slug.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(['.', '-', '_', ':']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the reasoning effort sent to one model.
+///
+/// Kimi K3 slugs accept only `low`, `high`, and `max`: `none`, `minimal`, and
+/// `low` clamp to `low`; `medium` and `high` clamp to `high`; `xhigh`, `max`,
+/// `ultra`, and `persistent` clamp to `max`; any unrecognized value is omitted
+/// (`None`). Every other model keeps the requested value unchanged.
+pub fn effective_reasoning_effort<'a>(model: &str, requested: &'a str) -> Option<&'a str> {
+    if !is_kimi_k3_model(model) {
+        return Some(requested);
+    }
+    match requested {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" | "ultra" | "persistent" => Some("max"),
+        _ => None,
     }
 }
 

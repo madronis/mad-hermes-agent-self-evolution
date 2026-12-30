@@ -455,6 +455,10 @@ pub struct UsageSnapshot {
     pub cached_tokens: Option<u64>,
     /// Cache-write prompt tokens when reported.
     pub cache_write_tokens: Option<u64>,
+    /// Completion tokens spent on reasoning when reported. They are already
+    /// included in the completion token count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     /// Reported cost when available.
     pub cost: Option<f64>,
     /// Whether the prompt token counter was present.
@@ -521,14 +525,16 @@ impl UsageSnapshot {
             || self.completion_is_reported()
             || self.cached_tokens.is_some()
             || self.cache_write_tokens.is_some()
+            || self.reasoning_tokens.is_some()
             || self.cost.is_some()
     }
 
-    /// Report whether no tokens, cache counters, or cost were reported.
+    /// Report whether no tokens, cache counters, reasoning tokens, or cost were reported.
     pub fn is_empty(&self) -> bool {
         self.token_total() == 0
             && self.cached_tokens.is_none_or(|value| value == 0)
             && self.cache_write_tokens.is_none_or(|value| value == 0)
+            && self.reasoning_tokens.is_none_or(|value| value == 0)
             && self.cost.is_none_or(|cost| cost.abs() <= 0.0)
     }
 }
@@ -644,6 +650,8 @@ impl BudgetGuard {
             combine_optional(state.usage.cached_tokens, usage.cached_tokens);
         state.usage.cache_write_tokens =
             combine_optional(state.usage.cache_write_tokens, usage.cache_write_tokens);
+        state.usage.reasoning_tokens =
+            combine_optional(state.usage.reasoning_tokens, usage.reasoning_tokens);
         state.usage.cost = combine_cost(state.usage.cost, usage.cost);
         let tokens_used = state.tokens_used;
         if state.exhausted_reason.is_none() {

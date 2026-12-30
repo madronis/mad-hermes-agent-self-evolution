@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use hermes_evolve_lm::budget::{MAX_NUM_RETRIES, UsageSnapshot, validate_timeout_seconds};
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest, LlmResponse};
+use hermes_evolve_lm::nous::effective_reasoning_effort;
 use hermes_evolve_lm::roles::{
     Endpoint, LOCAL_PLACEHOLDER_KEY, RoleBinding, is_loopback_only_hostname,
 };
@@ -152,13 +153,17 @@ impl HttpLlmClient {
     }
 
     fn request_body(&self, request: &LlmRequest) -> Result<Vec<u8>> {
+        let model = wire_model(&request.model);
         let outbound = OutboundRequest {
-            model: wire_model(&request.model),
+            model,
             messages: &request.messages,
             stream: false,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
-            reasoning_effort: request.reasoning_effort.as_deref(),
+            reasoning_effort: request
+                .reasoning_effort
+                .as_deref()
+                .and_then(|effort| effective_reasoning_effort(model, effort)),
         };
         let body = serde_json::to_vec(&outbound).map_err(|_| {
             LmError::Client(format!("could not encode the request for {}", self.host))
@@ -274,17 +279,48 @@ struct CompletionChoice {
     finish_reason: Option<String>,
 }
 
+/// One assistant message in a completion choice.
+///
+/// Reasoning models return `null` content while they think, on a turn cut by
+/// the output limit, and on tool-call turns, so both fields are optional.
 #[derive(Deserialize)]
 struct CompletionMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
+/// Token usage of an OpenAI-compatible completion.
+///
+/// The cache and reasoning details are optional counters that many providers
+/// omit, so each of them may be missing or null.
 #[derive(Deserialize)]
 #[allow(clippy::struct_field_names)]
 struct CompletionUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+/// Prompt token details of an OpenAI-compatible completion.
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+/// Completion token details of an OpenAI-compatible completion.
+#[derive(Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -310,13 +346,24 @@ fn parse_response(bytes: &[u8]) -> std::result::Result<LlmResponse, ()> {
             if let Some(total) = usage.total_tokens {
                 snapshot.total_tokens = total;
             }
+            // The nested detail object is the OpenAI-compatible shape; the
+            // flat counter is the fallback for providers that report only it.
+            snapshot.cached_tokens = usage
+                .prompt_tokens_details
+                .and_then(|details| details.cached_tokens)
+                .or(usage.prompt_cache_hit_tokens);
+            snapshot.reasoning_tokens = usage
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens);
             snapshot
         });
-    let mut response = LlmResponse::new(choice.message.content, usage);
+    let mut response = LlmResponse::new(choice.message.content.unwrap_or_default(), usage);
     if let Some(model) = completion.model {
         response = response.with_model(model);
     }
-    Ok(response.with_optional_finish_reason(choice.finish_reason))
+    Ok(response
+        .with_reasoning_content(choice.message.reasoning_content)
+        .with_optional_finish_reason(choice.finish_reason))
 }
 
 /// The model identifier sent on the wire to OpenAI-compatible endpoints.
@@ -611,5 +658,205 @@ mod tests {
         );
         let client = HttpLlmClient::from_binding(&spec).expect("client with allowlist");
         drop(client);
+    }
+
+    fn parse_choice(
+        message: &str,
+        finish_reason: &str,
+        usage: &str,
+    ) -> std::result::Result<LlmResponse, ()> {
+        parse_response(
+            format!(
+                r#"{{"model":"served/completion","choices":[{{"message":{message},"finish_reason":"{finish_reason}"}}],"usage":{usage}}}"#
+            )
+            .as_bytes(),
+        )
+    }
+
+    #[test]
+    fn parse_response_accepts_null_content_during_reasoning() {
+        // A thinking model that hits the output limit reports null content
+        // beside its reasoning text. The payload must parse so that the finish
+        // reason can surface the truncation as a typed error.
+        let response = parse_choice(
+            r#"{"role":"assistant","content":null,"reasoning_content":"weighing the options"}"#,
+            "length",
+            r#"{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}"#,
+        )
+        .expect("null content is a valid completion");
+
+        assert_eq!(response.text, "");
+        assert_eq!(
+            response.reasoning_content.as_deref(),
+            Some("weighing the options")
+        );
+        assert_eq!(response.provider_finish_reason.as_deref(), Some("length"));
+        assert!(matches!(
+            response.check_complete(),
+            Err(LmError::IncompleteGeneration)
+        ));
+    }
+
+    #[test]
+    fn parse_response_accepts_null_content_on_tool_call_turns() {
+        let response = parse_choice(
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}"#,
+            "tool_calls",
+            "null",
+        )
+        .expect("tool-call turn is a valid completion");
+
+        assert_eq!(response.text, "");
+        assert!(response.reasoning_content.is_none());
+        assert_eq!(
+            response.provider_finish_reason.as_deref(),
+            Some("tool_calls")
+        );
+        assert!(matches!(
+            response.check_complete(),
+            Err(LmError::IncompleteResponse)
+        ));
+        assert_eq!(response.usage, UsageSnapshot::default());
+    }
+
+    #[test]
+    fn parse_response_treats_absent_content_as_empty_text() {
+        let response = parse_choice(
+            r#"{"role":"assistant"}"#,
+            "stop",
+            r#"{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}"#,
+        )
+        .expect("message without content");
+
+        assert_eq!(response.text, "");
+        assert!(response.reasoning_content.is_none());
+        assert!(response.check_complete().is_ok());
+    }
+
+    #[test]
+    fn parse_response_keeps_reasoning_beside_final_text() {
+        let response = parse_choice(
+            r#"{"role":"assistant","content":"answer","reasoning_content":"draft"}"#,
+            "stop",
+            r#"{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}"#,
+        )
+        .expect("content with reasoning");
+
+        assert_eq!(response.text, "answer");
+        assert_eq!(response.reasoning_content.as_deref(), Some("draft"));
+    }
+
+    #[test]
+    fn parse_response_reads_nested_usage_details() {
+        let response = parse_choice(
+            r#"{"role":"assistant","content":"done"}"#,
+            "stop",
+            r#"{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":96,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":28,"audio_tokens":0}}"#,
+        )
+        .expect("nested usage details");
+
+        assert_eq!(response.usage.prompt_tokens, 100);
+        assert_eq!(response.usage.completion_tokens, 40);
+        assert_eq!(response.usage.total_tokens, 140);
+        assert_eq!(response.usage.cached_tokens, Some(96));
+        assert_eq!(response.usage.reasoning_tokens, Some(28));
+    }
+
+    #[test]
+    fn parse_response_reads_flat_prompt_cache_hit_tokens() {
+        let response = parse_choice(
+            r#"{"role":"assistant","content":"done"}"#,
+            "stop",
+            r#"{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140,"prompt_cache_hit_tokens":64}"#,
+        )
+        .expect("flat cache counter");
+
+        assert_eq!(response.usage.cached_tokens, Some(64));
+        assert_eq!(response.usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn parse_response_prefers_nested_cache_details_over_the_flat_counter() {
+        let response = parse_choice(
+            r#"{"role":"assistant","content":"done"}"#,
+            "stop",
+            r#"{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140,"prompt_cache_hit_tokens":64,"prompt_tokens_details":{"cached_tokens":32}}"#,
+        )
+        .expect("both cache counters");
+
+        assert_eq!(response.usage.cached_tokens, Some(32));
+    }
+
+    #[test]
+    fn parse_response_keeps_plain_and_empty_usage_without_details() {
+        let plain = parse_choice(
+            r#"{"role":"assistant","content":"done"}"#,
+            "stop",
+            r#"{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}"#,
+        )
+        .expect("plain usage");
+        assert_eq!(plain.usage.cached_tokens, None);
+        assert_eq!(plain.usage.reasoning_tokens, None);
+        assert_eq!(plain.usage.total_tokens, 18);
+
+        let empty_details = parse_choice(
+            r#"{"role":"assistant","content":"done"}"#,
+            "stop",
+            r#"{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_cache_hit_tokens":null,"prompt_tokens_details":null,"completion_tokens_details":{"reasoning_tokens":null}}"#,
+        )
+        .expect("null usage details");
+        assert_eq!(empty_details.usage.cached_tokens, None);
+        assert_eq!(empty_details.usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn parse_response_rejects_payloads_without_a_usable_choice() {
+        for body in [
+            b"not json".as_slice(),
+            br"{}".as_slice(),
+            br#"{"choices":[]}"#.as_slice(),
+            br#"{"choices":[{"message":{"role":"assistant","content":7},"finish_reason":"stop"}]}"#
+                .as_slice(),
+        ] {
+            assert!(
+                parse_response(body).is_err(),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    fn request_json(request: &LlmRequest) -> serde_json::Value {
+        let client = HttpLlmClient::from_binding(&binding("http://127.0.0.1:8000/v1", false))
+            .expect("local HTTP client");
+        let body = client.request_body(request).expect("request body");
+        serde_json::from_slice(&body).expect("JSON request body")
+    }
+
+    #[test]
+    fn request_body_omits_unset_reasoning_effort() {
+        let json = request_json(&LlmRequest::new(
+            "test/completion",
+            vec![ChatMessage::user("bounded input")],
+        ));
+
+        assert!(json.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn request_body_maps_reasoning_effort_for_kimi_k3_models() {
+        for (model, requested, sent) in [
+            ("openai/moonshotai/Kimi-K3.1-Pro", "medium", "high"),
+            ("moonshotai/Kimi-K3.1-Pro", "xhigh", "max"),
+            ("kimi-k3", "medium", "high"),
+            ("openai/moonshotai/Kimi-K3", "low", "low"),
+            ("openai/moonshotai/Kimi-K2.5", "medium", "medium"),
+            ("test/completion", "medium", "medium"),
+        ] {
+            let request = LlmRequest::new(model, vec![ChatMessage::user("bounded input")])
+                .with_reasoning_effort(requested);
+
+            assert_eq!(request_json(&request)["reasoning_effort"], sent, "{model}");
+        }
     }
 }

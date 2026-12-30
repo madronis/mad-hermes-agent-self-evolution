@@ -14,10 +14,10 @@ use hermes_evolve_lm::budget::{
 };
 use hermes_evolve_lm::client::{ChatMessage, LlmClient, LlmRequest, LlmResponse, MockLlm};
 use hermes_evolve_lm::nous::{
-    MODELS, NousRoute, assemble_stream, finish_completion, parse_record, receipt_hash,
-    request_headers, resolve_nous_key_from, validate_local_probe_packet_from,
-    validate_local_probe_response, validate_local_probe_status, validate_nous_status,
-    validate_num_predict, verify_meter, verify_meter_jsonl,
+    MODELS, NousRoute, assemble_stream, effective_reasoning_effort, finish_completion,
+    parse_record, receipt_hash, request_headers, resolve_nous_key_from,
+    validate_local_probe_packet_from, validate_local_probe_response, validate_local_probe_status,
+    validate_nous_status, validate_num_predict, verify_meter, verify_meter_jsonl,
 };
 use hermes_evolve_lm::roles::{
     BudgetedLm, DEFAULT_REFLECTION_MAX_TOKENS, Endpoint, EvolutionSpec, FactoryOptions,
@@ -906,4 +906,143 @@ fn verify_meter_reconciles_usage_and_bindings() {
             verify_meter(std::slice::from_ref(&row), std::slice::from_ref(&changed)).unwrap_err();
         assert!(error.to_string().contains(expected), "{field}: {error}");
     }
+}
+
+#[test]
+fn effective_reasoning_effort_maps_only_kimi_k3_levels() {
+    for (model, requested, sent) in [
+        ("kimi-k3", "none", Some("low")),
+        ("kimi-k3", "minimal", Some("low")),
+        ("kimi-k3", "low", Some("low")),
+        ("kimi-k3", "medium", Some("high")),
+        ("Kimi-K3.1-Pro", "medium", Some("high")),
+        ("moonshotai/Kimi-K3.1-Pro", "high", Some("high")),
+        ("openai/moonshotai/Kimi-K3.1-Pro", "xhigh", Some("max")),
+        ("kimi-k31-pro", "max", Some("max")),
+        ("kimi-k3:free", "ultra", Some("max")),
+        ("kimi-k3.1-pro:nitro", "persistent", Some("max")),
+        ("kimi-k3", "bogus", None),
+        ("kimi-k30", "medium", Some("medium")),
+        ("openai/moonshotai/Kimi-K2.5", "medium", Some("medium")),
+        ("kimi-k2-thinking", "xhigh", Some("xhigh")),
+        ("openai/gpt-6.3-astra", "medium", Some("medium")),
+        ("anthropic/claude-opus-5.5", "xhigh", Some("xhigh")),
+        ("", "medium", Some("medium")),
+    ] {
+        assert_eq!(
+            effective_reasoning_effort(model, requested),
+            sent,
+            "{model}/{requested}"
+        );
+    }
+}
+
+#[test]
+fn usage_snapshot_keeps_its_json_shape_and_reads_reasoning_tokens() {
+    // Usage without the reasoning counter still deserializes, and plain
+    // usage still serializes to the same eight keys as before.
+    let plain = UsageSnapshot::new(1, 2);
+    let encoded = serde_json::to_value(plain).unwrap();
+    let mut keys: Vec<&str> = encoded
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut expected_keys = [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "cost",
+        "prompt_reported",
+        "completion_reported",
+    ];
+    expected_keys.sort_unstable();
+    assert_eq!(keys, expected_keys);
+    let decoded: UsageSnapshot = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    assert_eq!(decoded.prompt_tokens, 1);
+    assert_eq!(decoded.completion_tokens, 2);
+    assert_eq!(decoded.total_tokens, 3);
+    assert!(decoded.prompt_reported);
+    assert!(decoded.completion_reported);
+    assert_eq!(decoded.reasoning_tokens, None);
+
+    // The counter appears only once it is reported, and then round-trips.
+    let mut reported = UsageSnapshot::new(100, 40);
+    reported.reasoning_tokens = Some(28);
+    let encoded = serde_json::to_value(reported).unwrap();
+    assert_eq!(encoded["reasoning_tokens"], json!(28));
+    let decoded: UsageSnapshot = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    assert_eq!(decoded.reasoning_tokens, Some(28));
+
+    // Reported reasoning tokens alone make the usage a non-empty entry.
+    let mut only_reasoning = UsageSnapshot::default();
+    assert!(only_reasoning.is_empty());
+    only_reasoning.reasoning_tokens = Some(0);
+    assert!(only_reasoning.is_empty());
+    only_reasoning.reasoning_tokens = Some(1);
+    assert!(!only_reasoning.is_empty());
+}
+
+#[test]
+fn budget_guard_aggregates_reported_reasoning_tokens() {
+    let guard = BudgetGuard::new(CallBudget::unbounded(), None).unwrap();
+    guard.record_usage(&UsageSnapshot::new(10, 5));
+    assert_eq!(guard.usage().reasoning_tokens, None);
+
+    let mut first = UsageSnapshot::new(10, 5);
+    first.reasoning_tokens = Some(3);
+    guard.record_usage(&first);
+    let mut second = UsageSnapshot::new(10, 5);
+    second.reasoning_tokens = Some(4);
+    guard.record_usage(&second);
+    guard.record_usage(&UsageSnapshot::new(10, 5));
+
+    // Unreported reasoning tokens never reset or change the running total.
+    assert_eq!(guard.usage().reasoning_tokens, Some(7));
+    assert_eq!(guard.usage().completion_tokens, 20);
+    assert_eq!(guard.tokens_used(), 60);
+
+    // A snapshot carrying only cache_write_tokens still records its entry.
+    let cache_write_guard = BudgetGuard::new(CallBudget::unbounded(), None).unwrap();
+    let cache_write_only = UsageSnapshot {
+        cache_write_tokens: Some(12),
+        ..UsageSnapshot::default()
+    };
+    cache_write_guard.record_usage(&cache_write_only);
+    assert_eq!(cache_write_guard.usage().cache_write_tokens, Some(12));
+    assert!(!cache_write_only.is_empty());
+}
+
+#[test]
+fn llm_response_reasoning_content_is_optional_in_json() {
+    let plain = LlmResponse::new("text", UsageSnapshot::new(1, 2))
+        .with_model("openai/task")
+        .with_finish_reason("stop");
+    let encoded = serde_json::to_value(&plain).unwrap();
+    assert!(encoded.get("reasoning_content").is_none());
+    let decoded: LlmResponse = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), encoded);
+    assert_eq!(decoded.text, "text");
+    assert_eq!(decoded.reasoning_content, None);
+
+    let reasoning = plain
+        .clone()
+        .with_reasoning_content(Some("draft".to_owned()));
+    let reasoning_encoded = serde_json::to_value(&reasoning).unwrap();
+    let decoded: LlmResponse = serde_json::from_value(reasoning_encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), reasoning_encoded);
+    assert_eq!(decoded.reasoning_content.as_deref(), Some("draft"));
+    assert_eq!(
+        reasoning
+            .clone()
+            .with_reasoning_content(None)
+            .reasoning_content,
+        None
+    );
 }

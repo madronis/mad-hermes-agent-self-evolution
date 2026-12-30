@@ -957,6 +957,35 @@ fn unknown_route() -> RouteDescription {
     }
 }
 
+/// Return the bare slug of a configured identifier in ASCII lowercase.
+///
+/// The slug is the text after the last `/`, so provider namespaces such as
+/// `openai/` or `moonshotai/` never take part in slug matching.
+pub(crate) fn model_slug(model: &str) -> String {
+    model
+        .rsplit_once('/')
+        .map_or(model, |(_, slug)| slug)
+        .to_ascii_lowercase()
+}
+
+/// Resolve the sampling temperature sent for one role request.
+///
+/// Always-thinking Kimi slugs (`kimi-k3*` and `kimi-k2.5*`) refuse a zero
+/// sampling temperature, so a requested zero is sent as `1.0` for them. Every
+/// other model keeps the requested value unchanged, including zero.
+pub fn effective_role_temperature(model: &str, requested: Option<f64>) -> Option<f64> {
+    let temperature = requested?;
+    if temperature != 0.0 {
+        return requested;
+    }
+    let slug = model_slug(model);
+    if slug.starts_with("kimi-k3") || slug.starts_with("kimi-k2.5") {
+        Some(1.0)
+    } else {
+        Some(temperature)
+    }
+}
+
 /// Client wrapper that charges budgets and checks fresh and cached responses.
 #[derive(Debug, Clone)]
 pub struct BudgetedLm<C> {
@@ -1084,6 +1113,7 @@ impl<C> BudgetedLm<C> {
         if self.role_temperature.is_some() {
             effective.temperature = self.role_temperature;
         }
+        effective.temperature = effective_role_temperature(&effective.model, effective.temperature);
         if self.role_max_tokens.is_some() {
             effective.max_tokens = self.role_max_tokens;
         }
@@ -1713,6 +1743,7 @@ fn ipv6_is_local(address: Ipv6Addr) -> bool {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::budget::UsageSnapshot;
     use crate::client::{ChatMessage, LlmRequest, MockLlm};
     use crate::error::LmError;
 
@@ -2253,5 +2284,116 @@ mod tests {
         )
         .expect("local http endpoint with allowlist");
         assert!(endpoint.is_local());
+    }
+
+    #[test]
+    fn effective_role_temperature_replaces_zero_only_for_always_thinking_models() {
+        // Namespaced, mixed-case, and bare slugs of the two families all send
+        // a requested zero as 1.0.
+        for model in [
+            "kimi-k3",
+            "kimi-k3.1-pro",
+            "Kimi-K3.1-Pro",
+            "moonshotai/Kimi-K3.1-Pro",
+            "openai/moonshotai/Kimi-K3.1-Pro",
+            "openai/kimi-k2.5",
+            "moonshotai/Kimi-K2.5",
+        ] {
+            assert_eq!(
+                effective_role_temperature(model, Some(0.0)),
+                Some(1.0),
+                "{model}"
+            );
+            assert_eq!(
+                effective_role_temperature(model, Some(-0.0)),
+                Some(1.0),
+                "{model}"
+            );
+        }
+
+        // A nonzero request and an unset request pass through untouched.
+        assert_eq!(effective_role_temperature("kimi-k3", Some(0.3)), Some(0.3));
+        assert_eq!(effective_role_temperature("kimi-k3", None), None);
+
+        // Every other model keeps zero, and every other value, unchanged.
+        for model in [
+            "openai/test-model",
+            "test/completion",
+            "kimi-k2-thinking",
+            "moonshotai/Kimi-K2.6",
+            "kimi-k2",
+            "",
+        ] {
+            assert_eq!(
+                effective_role_temperature(model, Some(0.0)),
+                Some(0.0),
+                "{model}"
+            );
+            assert_eq!(effective_role_temperature(model, None), None, "{model}");
+        }
+        assert_eq!(
+            effective_role_temperature("openai/test-model", Some(0.7)),
+            Some(0.7)
+        );
+    }
+
+    #[test]
+    fn effective_request_applies_the_model_aware_temperature() {
+        let lm = BudgetedLm::new(MockLlm::default(), Role::Judge, guard());
+        for (model, expected) in [
+            ("openai/test-model", 0.0_f64),
+            ("openai/moonshotai/Kimi-K3.1-Pro", 1.0_f64),
+        ] {
+            let request =
+                LlmRequest::new(model, vec![ChatMessage::user("score this")]).with_temperature(0.0);
+
+            let effective = lm.effective_request(&request).expect("effective request");
+
+            assert_eq!(
+                effective.temperature.map(f64::to_bits),
+                Some(expected.to_bits()),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_temperature_roles_send_one_for_kimi_and_zero_for_every_other_model() {
+        for (model, expected) in [
+            ("openai/test-model", 0.0_f64),
+            ("openai/moonshotai/Kimi-K3.1-Pro", 1.0_f64),
+        ] {
+            let roles = BTreeMap::from([
+                (Role::Judge, RoleSpec::new(model).with_temperature(0.0)),
+                (Role::Task, RoleSpec::new(model)),
+            ]);
+            let factory = ModelFactory::new(roles, FactoryOptions::new()).expect("factory");
+
+            // The judge override replaces the caller's request temperature.
+            let judge_mock = MockLlm::new([LlmResponse::new("score", UsageSnapshot::default())]);
+            let judge = factory.lm(Role::Judge, &judge_mock).expect("judge client");
+            judge
+                .complete(&request().with_temperature(99.0))
+                .expect("scored response");
+
+            // The task role has no override, so the caller's zero is sent.
+            let task_mock = MockLlm::new([LlmResponse::new("run", UsageSnapshot::default())]);
+            let task = factory.lm(Role::Task, &task_mock).expect("task client");
+            task.complete(&request().with_temperature(0.0))
+                .expect("task response");
+
+            for (role, requests) in [
+                (Role::Judge, judge_mock.requests()),
+                (Role::Task, task_mock.requests()),
+            ] {
+                assert_eq!(requests.len(), 1, "{role}");
+                assert_eq!(requests[0].model, model, "{role}");
+                assert_eq!(
+                    requests[0].temperature.map(f64::to_bits),
+                    Some(expected.to_bits()),
+                    "{role} on {model}"
+                );
+            }
+        }
     }
 }

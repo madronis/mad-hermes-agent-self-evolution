@@ -135,6 +135,9 @@ pub struct LlmResponse {
     /// Assembled text content.
     #[serde(default)]
     pub text: String,
+    /// Reasoning text returned beside the content when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     /// Normalized finish reason when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
@@ -174,6 +177,12 @@ impl LlmResponse {
         self.provider_model = Some(model.into());
         self.model.clone_from(&self.provider_model);
         self.legacy = false;
+        self
+    }
+
+    /// Set the reasoning text returned beside the content.
+    pub fn with_reasoning_content(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning;
         self
     }
 
