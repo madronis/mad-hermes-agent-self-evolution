@@ -27,7 +27,8 @@ use crate::json::{dumps_default, is_sha256, parse_unique};
 use crate::util::{
     FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components,
     isolate_process_group, resolve_path, sanitize_subprocess_env_from,
-    spawn_thread_with_transient_retry, spawn_with_transient_retry, terminate_process_group,
+    spawn_thread_with_transient_retry_until, spawn_with_transient_retry_until,
+    terminate_process_group,
 };
 
 /// One planned run cell: arm, task, variant, and repeat index.
@@ -578,34 +579,46 @@ fn bounded_output_with_timeout(
     program: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    let child = spawn_with_transient_retry(program)?;
+    let child = spawn_with_transient_retry_until(program, Instant::now() + timeout)?;
     bounded_output_of_child(child, timeout)
 }
 
+/// Collect a launched child's bounded standard output within `timeout`.
+///
+/// The stdout reader thread is spawned with deadline-bounded transient
+/// retries; while the retries run, the child's output buffers in the pipe.
+/// If the reader thread still cannot spawn once the deadline has passed, the
+/// child's process group is terminated and reaped, so no child leaks.
 fn bounded_output_of_child(
     mut child: std::process::Child,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
+    let deadline = Instant::now() + timeout;
     let Some(stdout) = child.stdout.take() else {
         terminate_process_group(&mut child);
         return Err(std::io::Error::other("missing child stdout"));
     };
     let (sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
-    let reader = match spawn_thread_with_transient_retry("attempt-stdout", move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take(MAX_DOCUMENT_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = sender.send(result);
-    }) {
+    let reader = match spawn_thread_with_transient_retry_until(
+        "attempt-stdout",
+        move || {
+            let mut bytes = Vec::new();
+            let result = stdout
+                .take(MAX_DOCUMENT_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            let _ = sender.send(result);
+        },
+        deadline,
+    ) {
         Ok(reader) => reader,
         Err(error) => {
+            // The reader never started, so nothing drains the pipe;
+            // terminate and reap the child instead of leaking it.
             terminate_process_group(&mut child);
             return Err(error);
         }
     };
-    let deadline = Instant::now() + timeout;
     let stdout = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => {
@@ -699,7 +712,11 @@ where
     )?;
     let mut program = attempt_command_with_env(command, &name, std::env::vars_os())?;
     program.stdin(inherited_lock(lock)?);
-    let child = match spawn_with_transient_retry(&mut program) {
+    // Retry transient spawn storms until the launch deadline. No child
+    // exists yet, so a failed spawn leaves nothing to terminate or reap,
+    // and the start line, cell lock, and run id keep their recorded shape.
+    let deadline = Instant::now() + timeout;
+    let child = match spawn_with_transient_retry_until(&mut program, deadline) {
         Ok(child) => child,
         Err(error) => return Ok((name, Launch::Unfinished(error.to_string()))),
     };

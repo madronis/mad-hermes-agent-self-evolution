@@ -135,20 +135,118 @@ where
     T: Send + 'static,
 {
     let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
-    retry_transient(|| {
-        let slot = std::sync::Arc::clone(&slot);
-        std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                let task = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                match task {
-                    Some(task) => task(),
-                    None => unreachable!("started thread lost its closure"),
+    retry_transient(|| spawn_thread_from_slot(name, std::sync::Arc::clone(&slot)))
+}
+
+/// Spawn a named thread that takes its one-shot closure from `slot`.
+///
+/// The slot keeps the closure alive across retried spawn attempts, so a
+/// failed attempt never loses it and a later attempt still runs it exactly
+/// once.
+fn spawn_thread_from_slot<F, T>(
+    name: &str,
+    slot: std::sync::Arc<std::sync::Mutex<Option<F>>>,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let task = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match task {
+                Some(task) => task(),
+                None => unreachable!("started thread lost its closure"),
+            }
+        })
+}
+
+/// Whether an operating-system error is a transient spawn failure.
+///
+/// `WouldBlock` and `Interrupted` are the retryable kinds on every platform;
+/// macOS spawn storms can additionally surface as raw errors 35 (`EAGAIN`)
+/// and 11 (`EDEADLK`) while process and thread resources are exhausted.
+fn is_transient_spawn_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    ) || is_transient_spawn_errno(error.raw_os_error())
+}
+
+/// macOS reports spawn-storm resource exhaustion through these raw numbers.
+#[cfg(target_os = "macos")]
+fn is_transient_spawn_errno(raw: Option<i32>) -> bool {
+    // 35 is `EAGAIN`; 11 is `EDEADLK`.
+    matches!(raw, Some(35) | Some(11))
+}
+
+/// Other platforms classify transient spawn failures through the error kind.
+#[cfg(not(target_os = "macos"))]
+fn is_transient_spawn_errno(_raw: Option<i32>) -> bool {
+    false
+}
+
+/// Retry transient OS errors with bounded exponential backoff until `deadline`.
+///
+/// The first attempt runs immediately; subsequent attempts follow 10, 20, 40,
+/// and 80 millisecond waits capped at 100 milliseconds. No sleep starts once
+/// the remaining time is smaller than the next wait, and no retry attempt runs
+/// once `deadline` has been reached.
+pub(crate) fn retry_transient_until<T>(
+    deadline: std::time::Instant,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
+    const MAX_DELAY_MS: u64 = 100;
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_spawn_error(&error) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let delay = std::time::Duration::from_millis(
+                    DELAYS_MS.get(attempt).copied().unwrap_or(MAX_DELAY_MS),
+                );
+                if remaining <= delay {
+                    return Err(error);
                 }
-            })
+                std::thread::sleep(delay);
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Spawn a subprocess, retrying transient OS errors until `deadline`.
+pub(crate) fn spawn_with_transient_retry_until(
+    command: &mut std::process::Command,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::Child> {
+    retry_transient_until(deadline, || command.spawn())
+}
+
+/// Spawn a named thread, retaining its one-shot closure across transient
+/// spawn failures until `deadline`.
+pub(crate) fn spawn_thread_with_transient_retry_until<F, T>(
+    name: &str,
+    f: F,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+    retry_transient_until(deadline, || {
+        spawn_thread_from_slot(name, std::sync::Arc::clone(&slot))
     })
 }
 
@@ -1585,5 +1683,85 @@ mod windows_attribute_tests {
             FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE
         ));
         assert!(!windows_reparse_bits(0));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    use super::retry_transient_until;
+
+    #[test]
+    fn retry_until_deadline_survives_ten_transient_failures() {
+        let mut attempts = 0usize;
+        let outcome = retry_transient_until(Instant::now() + Duration::from_secs(5), || {
+            attempts += 1;
+            if attempts <= 10 {
+                Err(std::io::Error::from(ErrorKind::WouldBlock))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(
+            outcome.is_ok(),
+            "ten transient failures must still reach the successful attempt"
+        );
+        assert_eq!(attempts, 11, "every retry attempt must reach the spawner");
+    }
+
+    #[test]
+    fn non_transient_errors_fail_on_the_first_attempt_without_waiting() {
+        let mut attempts = 0usize;
+        let started = Instant::now();
+        let outcome = retry_transient_until::<()>(Instant::now() + Duration::from_secs(60), || {
+            attempts += 1;
+            Err(std::io::Error::from(ErrorKind::PermissionDenied))
+        });
+        let Err(error) = outcome else {
+            panic!("a non-transient error must fail");
+        };
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1, "a non-transient error must not be retried");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a non-transient error must fail without waiting for the deadline"
+        );
+    }
+
+    #[test]
+    fn deadline_expiration_stops_transient_retries() {
+        let mut attempts = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let outcome = retry_transient_until::<()>(deadline, || {
+            attempts += 1;
+            if attempts > 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "no retry attempt may start at or after the deadline"
+                );
+            }
+            Err(std::io::Error::from(ErrorKind::WouldBlock))
+        });
+        let Err(error) = outcome else {
+            panic!("an exhausted deadline must fail");
+        };
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(
+            (1..=6).contains(&attempts),
+            "retries must stop before the deadline, got {attempts}"
+        );
+
+        let mut expired_attempts = 0usize;
+        let expired = retry_transient_until::<()>(Instant::now(), || {
+            expired_attempts += 1;
+            Err(std::io::Error::from(ErrorKind::WouldBlock))
+        });
+        assert!(expired.is_err());
+        assert_eq!(
+            expired_attempts, 1,
+            "an already-expired deadline runs only the initial attempt"
+        );
     }
 }
