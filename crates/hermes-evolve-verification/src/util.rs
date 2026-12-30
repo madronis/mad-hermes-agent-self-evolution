@@ -181,7 +181,7 @@ fn is_transient_spawn_error(error: &std::io::Error) -> bool {
 #[cfg(target_os = "macos")]
 fn is_transient_spawn_errno(raw: Option<i32>) -> bool {
     // 35 is `EAGAIN`; 11 is `EDEADLK`.
-    matches!(raw, Some(35) | Some(11))
+    matches!(raw, Some(35 | 11))
 }
 
 /// Other platforms classify transient spawn failures through the error kind.
