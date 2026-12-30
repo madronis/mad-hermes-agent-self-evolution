@@ -954,19 +954,23 @@ fn never_retried_loss_is_unknown() -> TestResult {
 #[test]
 fn refused_launches_leave_no_line() -> TestResult {
     let panel = Panel::new()?;
+    let outcome = panel.launch("learned", 0, "ok", Some(false), None)?;
     assert_eq!(
-        panel
-            .launch("learned", 0, "ok", Some(false), None)?
-            .exit_code,
-        0
+        outcome.exit_code, 0,
+        "the first launch must succeed: {}",
+        outcome.stderr
     );
+    let outcome = panel.launch("learned", 1, "crash", None, None)?;
     assert_eq!(
-        panel.launch("learned", 1, "crash", None, None)?.exit_code,
-        1
+        outcome.exit_code, 1,
+        "the first crash must be recorded: {}",
+        outcome.stderr
     );
+    let outcome = panel.launch("learned", 1, "crash", None, None)?;
     assert_eq!(
-        panel.launch("learned", 1, "crash", None, None)?.exit_code,
-        1
+        outcome.exit_code, 1,
+        "the repeated crash must be recorded: {}",
+        outcome.stderr
     );
     let before = fs::read(&panel.ledger)?;
     for (index, task, why) in [

@@ -95,8 +95,9 @@ where
 /// Retry transient OS errors with bounded exponential backoff.
 ///
 /// Up to seven attempts run, waiting 10, 20, 40, 80, 160, and 320 milliseconds
-/// between attempts when the OS reports a transient `WouldBlock` or `Interrupted`
-/// failure.
+/// between attempts when the OS reports a transient spawn failure. macOS
+/// `EPERM` failures retry at most five times, for about 310 milliseconds in
+/// total, before the error is returned.
 pub(crate) fn retry_transient<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     const DELAYS_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
     let mut attempt = 0usize;
@@ -104,11 +105,7 @@ pub(crate) fn retry_transient<T>(mut op: impl FnMut() -> std::io::Result<T>) -> 
         match op() {
             Ok(value) => return Ok(value),
             Err(error)
-                if attempt < DELAYS_MS.len()
-                    && matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
+                if attempt < DELAYS_MS.len() && is_retryable_spawn_error(&error, attempt) =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
                 attempt += 1;
@@ -168,8 +165,9 @@ where
 /// Whether an operating-system error is a transient spawn failure.
 ///
 /// `WouldBlock` and `Interrupted` are the retryable kinds on every platform;
-/// macOS spawn storms can additionally surface as raw errors 35 (`EAGAIN`)
-/// and 11 (`EDEADLK`) while process and thread resources are exhausted.
+/// macOS spawn storms can additionally surface as raw errors 11 (`EDEADLK`),
+/// 12 (`ENOMEM`), 23 (`ENFILE`), 24 (`EMFILE`), and 35 (`EAGAIN`) while
+/// process and thread resources are exhausted.
 fn is_transient_spawn_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -180,8 +178,9 @@ fn is_transient_spawn_error(error: &std::io::Error) -> bool {
 /// macOS reports spawn-storm resource exhaustion through these raw numbers.
 #[cfg(target_os = "macos")]
 fn is_transient_spawn_errno(raw: Option<i32>) -> bool {
-    // 35 is `EAGAIN`; 11 is `EDEADLK`.
-    matches!(raw, Some(35 | 11))
+    // 11 is `EDEADLK`, 12 is `ENOMEM`, 23 is `ENFILE`, 24 is `EMFILE`, and
+    // 35 is `EAGAIN`.
+    matches!(raw, Some(11 | 12 | 23 | 24 | 35))
 }
 
 /// Other platforms classify transient spawn failures through the error kind.
@@ -190,12 +189,37 @@ fn is_transient_spawn_errno(_raw: Option<i32>) -> bool {
     false
 }
 
+/// Maximum short retries for a transient macOS `EPERM` spawn failure.
+///
+/// XNU `posix_spawn` can report `EPERM` while a spawn storm exhausts process
+/// resources. The cap keeps a genuinely permanent `EPERM` from waiting for a
+/// caller's distant deadline: five retries with the delays below total about
+/// 310 milliseconds.
+const MACOS_EPERM_MAX_RETRIES: usize = 5;
+
+/// Whether `attempt` is still inside the bounded macOS `EPERM` retry cap.
+fn is_bounded_macos_eperm(raw: Option<i32>, attempt: usize) -> bool {
+    raw == Some(1) && attempt < MACOS_EPERM_MAX_RETRIES
+}
+
+/// Whether a spawn error may be retried on the given attempt.
+///
+/// Bounded macOS `EPERM` retries join the platform transient kinds and errnos
+/// so job and thread spawns survive a macOS spawn storm without letting a
+/// permanent `EPERM` loop until the caller's deadline.
+fn is_retryable_spawn_error(error: &std::io::Error, attempt: usize) -> bool {
+    is_transient_spawn_error(error)
+        || (cfg!(target_os = "macos") && is_bounded_macos_eperm(error.raw_os_error(), attempt))
+}
+
 /// Retry transient OS errors with bounded exponential backoff until `deadline`.
 ///
 /// The first attempt runs immediately; subsequent attempts follow 10, 20, 40,
 /// and 80 millisecond waits capped at 100 milliseconds. No sleep starts once
 /// the remaining time is smaller than the next wait, and no retry attempt runs
-/// once `deadline` has been reached.
+/// once `deadline` has been reached. macOS `EPERM` failures retry at most five
+/// times before the error is returned, so a permanent `EPERM` never waits for
+/// a distant deadline.
 pub(crate) fn retry_transient_until<T>(
     deadline: std::time::Instant,
     mut op: impl FnMut() -> std::io::Result<T>,
@@ -206,7 +230,7 @@ pub(crate) fn retry_transient_until<T>(
     loop {
         match op() {
             Ok(value) => return Ok(value),
-            Err(error) if is_transient_spawn_error(&error) => {
+            Err(error) if is_retryable_spawn_error(&error, attempt) => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 let delay = std::time::Duration::from_millis(
                     DELAYS_MS.get(attempt).copied().unwrap_or(MAX_DELAY_MS),
@@ -1691,7 +1715,120 @@ mod retry_tests {
     use std::io::ErrorKind;
     use std::time::{Duration, Instant};
 
-    use super::retry_transient_until;
+    use super::{
+        MACOS_EPERM_MAX_RETRIES, is_bounded_macos_eperm, retry_transient, retry_transient_until,
+    };
+    #[cfg(target_os = "macos")]
+    use super::{is_transient_spawn_errno, is_transient_spawn_error};
+
+    #[test]
+    fn retry_transient_recovers_from_retryable_kinds() {
+        for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+            let mut attempts = 0usize;
+            let outcome = retry_transient(|| {
+                attempts += 1;
+                if attempts < 2 {
+                    Err(std::io::Error::from(kind))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(outcome.is_ok(), "{kind:?} must retry cleanly");
+            assert_eq!(attempts, 2, "{kind:?} must reach the successful attempt");
+        }
+    }
+
+    #[test]
+    fn bounded_macos_eperm_stops_at_the_retry_cap() {
+        assert_eq!(MACOS_EPERM_MAX_RETRIES, 5);
+        for attempt in 0..MACOS_EPERM_MAX_RETRIES {
+            assert!(
+                is_bounded_macos_eperm(Some(1), attempt),
+                "EPERM attempt {attempt} must stay inside the retry cap"
+            );
+        }
+        assert!(
+            !is_bounded_macos_eperm(Some(1), MACOS_EPERM_MAX_RETRIES),
+            "the retry cap must stop a permanent EPERM"
+        );
+        assert!(!is_bounded_macos_eperm(None, 0));
+        assert!(!is_bounded_macos_eperm(Some(11), 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_spawn_storm_errnos_retry_cleanly() {
+        for raw in [11, 12, 23, 24, 35] {
+            assert!(
+                is_transient_spawn_errno(Some(raw)),
+                "raw errno {raw} must classify as transient"
+            );
+            assert!(
+                is_transient_spawn_error(&std::io::Error::from_raw_os_error(raw)),
+                "raw errno {raw} must be a transient spawn error"
+            );
+            let mut attempts = 0usize;
+            let outcome = retry_transient_until(Instant::now() + Duration::from_secs(5), || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(raw))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(outcome.is_ok(), "raw errno {raw} must retry cleanly");
+            assert_eq!(attempts, 2, "raw errno {raw} must retry exactly once");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_eperm_retries_are_bounded_before_a_distant_deadline() {
+        let started = Instant::now();
+        let mut attempts = 0usize;
+        let outcome =
+            retry_transient_until::<()>(Instant::now() + Duration::from_secs(600), || {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(1))
+            });
+        let Err(error) = outcome else {
+            panic!("a permanent EPERM must fail");
+        };
+        assert_eq!(error.raw_os_error(), Some(1));
+        assert_eq!(
+            attempts,
+            MACOS_EPERM_MAX_RETRIES + 1,
+            "EPERM must stop after the initial attempt plus the bounded retries"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a permanent EPERM must not wait for the deadline"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_eperm_retries_in_retry_transient_are_bounded() {
+        let started = Instant::now();
+        let mut attempts = 0usize;
+        let outcome = retry_transient::<()>(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(1))
+        });
+        let Err(error) = outcome else {
+            panic!("a permanent EPERM must fail");
+        };
+        assert_eq!(error.raw_os_error(), Some(1));
+        assert_eq!(
+            attempts,
+            MACOS_EPERM_MAX_RETRIES + 1,
+            "retry_transient must stop EPERM after the bounded retries"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a permanent EPERM must fail after the short bounded wait"
+        );
+    }
 
     #[test]
     fn retry_until_deadline_survives_ten_transient_failures() {
@@ -1713,21 +1850,24 @@ mod retry_tests {
 
     #[test]
     fn non_transient_errors_fail_on_the_first_attempt_without_waiting() {
-        let mut attempts = 0usize;
-        let started = Instant::now();
-        let outcome = retry_transient_until::<()>(Instant::now() + Duration::from_secs(60), || {
-            attempts += 1;
-            Err(std::io::Error::from(ErrorKind::PermissionDenied))
-        });
-        let Err(error) = outcome else {
-            panic!("a non-transient error must fail");
-        };
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert_eq!(attempts, 1, "a non-transient error must not be retried");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "a non-transient error must fail without waiting for the deadline"
-        );
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            let mut attempts = 0usize;
+            let started = Instant::now();
+            let outcome =
+                retry_transient_until::<()>(Instant::now() + Duration::from_secs(60), || {
+                    attempts += 1;
+                    Err(std::io::Error::from(kind))
+                });
+            let Err(error) = outcome else {
+                panic!("a non-transient {kind:?} error must fail");
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, 1, "{kind:?} must not be retried");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{kind:?} must fail without waiting for the deadline"
+            );
+        }
     }
 
     #[test]
