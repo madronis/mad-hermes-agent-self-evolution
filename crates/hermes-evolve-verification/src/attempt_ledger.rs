@@ -24,11 +24,13 @@ use crate::content_placebo::check_placebo_plan;
 use crate::error::{Result, VerificationError};
 use crate::harness::sha256;
 use crate::json::{dumps_default, is_sha256, parse_unique};
+#[cfg(all(unix, test))]
+use crate::util::hold_inflight_spawn_guard;
 use crate::util::{
-    FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, ensure_no_symlink_components,
-    isolate_process_group, resolve_path, sanitize_subprocess_env_from,
-    spawn_thread_with_transient_retry_until, spawn_with_transient_retry_until,
-    terminate_process_group,
+    FileLock, MAX_DOCUMENT_BYTES, apply_no_follow, drain_inflight_spawns,
+    ensure_no_symlink_components, isolate_process_group, resolve_path,
+    sanitize_subprocess_env_from, spawn_thread_with_transient_retry_until,
+    spawn_with_transient_retry_until, terminate_process_group,
 };
 
 /// One planned run cell: arm, task, variant, and repeat index.
@@ -892,15 +894,7 @@ fn run_cell_with_timeout(
     options.read(true).append(true).create(true);
     apply_no_follow(&mut options)?;
     let lock = FileLock::new(options.open(&lock_path)?);
-    match lock.file().try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(value_error("this cell is already running"));
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            return Err(VerificationError::Io(error));
-        }
-    }
+    try_acquire_cell_lock(&lock)?;
     let recorded = record(
         path,
         plan,
@@ -922,6 +916,101 @@ fn run_cell_with_timeout(
         Launch::Unfinished(reason) => Some(reason),
     };
     Ok((run, unfinished))
+}
+
+/// Bounded tail of slept retries for a phantom cell-lock holder.
+#[cfg(unix)]
+const PHANTOM_LOCK_RETRIES: usize = 5;
+/// Delay between two slept phantom-holder retries.
+#[cfg(unix)]
+const PHANTOM_LOCK_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// Acquire one cell lock without mistaking a phantom copy for a real holder,
+/// using the bounded production tail.
+///
+/// Tests call [`try_acquire_cell_lock_with_retries`] directly so they can
+/// pin the retry loop with explicit tails.
+fn try_acquire_cell_lock(lock: &FileLock) -> Result<()> {
+    #[cfg(unix)]
+    let (max_retries, retry_delay) = (PHANTOM_LOCK_RETRIES, PHANTOM_LOCK_RETRY_DELAY);
+    #[cfg(not(unix))]
+    let (max_retries, retry_delay) = (0, Duration::ZERO);
+    try_acquire_cell_lock_with_retries(lock, max_retries, retry_delay)
+}
+
+/// Acquire one cell lock with an explicit drained-retry tail.
+///
+/// The fast path is a plain `try_lock`. When it reports `WouldBlock`, a
+/// sibling thread of this process may still own a transient copy of the
+/// descriptor inside a `fork()` that has not reached `execve()` yet, so the
+/// in-flight spawns of this process are drained and the lock is retried
+/// across the given tail before a real live attempt or a real live
+/// descendant is reported.
+fn try_acquire_cell_lock_with_retries(
+    lock: &FileLock,
+    max_retries: usize,
+    retry_delay: Duration,
+) -> Result<()> {
+    match lock.file().try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            retry_drained_cell_lock(lock, max_retries, retry_delay)
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(VerificationError::Io(error)),
+    }
+}
+
+/// Retry a drained cell lock, tolerating the bounded phantom-copy tail.
+///
+/// The first retry drains and probes while still holding the exclusive
+/// drain guard, so no sibling spawn can start between the drain and the
+/// `try_lock` and slip a fresh phantom descriptor copy past it. The slept
+/// tail then covers spawns outside the `spawn_with_transient_retry`
+/// helpers, direct test fixture spawns for example, plus any residual
+/// kernel descriptor teardown. Every sleep runs with the drain guard
+/// released, and every retry drains again while holding the guard across
+/// its own `try_lock`. A cell still blocked after the tail is genuinely
+/// running.
+#[cfg(unix)]
+fn retry_drained_cell_lock(
+    lock: &FileLock,
+    max_retries: usize,
+    retry_delay: Duration,
+) -> Result<()> {
+    {
+        let _drain = drain_inflight_spawns();
+        match lock.file().try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(VerificationError::Io(error));
+            }
+        }
+    }
+    for _ in 0..max_retries {
+        std::thread::sleep(retry_delay);
+        let _drain = drain_inflight_spawns();
+        match lock.file().try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(VerificationError::Io(error));
+            }
+        }
+    }
+    Err(value_error("this cell is already running"))
+}
+
+/// Platforms without Unix fork inheritance have no phantom copies, so a
+/// blocked cell is reported immediately; the drain helper is a no-op there.
+#[cfg(not(unix))]
+fn retry_drained_cell_lock(
+    _lock: &FileLock,
+    _max_retries: usize,
+    _retry_delay: Duration,
+) -> Result<()> {
+    let _drain = drain_inflight_spawns();
+    Err(value_error("this cell is already running"))
 }
 
 /// Parsed arguments of one attempt-ledger subcommand.
@@ -1189,6 +1278,141 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "process group kill took too long: {elapsed:?}"
         );
+        Ok(())
+    }
+
+    /// Open one cell lock file as a fresh open file description.
+    #[cfg(unix)]
+    fn open_cell_lock(path: &Path) -> Result<FileLock> {
+        let mut options = OpenOptions::new();
+        options.read(true).append(true).create(true);
+        Ok(FileLock::new(options.open(path)?))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cell_lock_acquires_an_unlocked_file_immediately() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let lock = open_cell_lock(&temp.path().join("cell.lock"))?;
+        // Park one sibling inside a simulated spawn window: the uncontended
+        // fast path must succeed without ever blocking on the in-flight
+        // spawn barrier.
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+        let (unpark_tx, unpark_rx) = mpsc::channel::<()>();
+        let parking = thread::spawn(move || {
+            let guard = hold_inflight_spawn_guard();
+            let _ = parked_tx.send(());
+            let _ = unpark_rx.recv();
+            drop(guard);
+        });
+        parked_rx
+            .recv()
+            .map_err(|_| value_error("spawn-guard thread lost its parked signal"))?;
+        let started = Instant::now();
+        try_acquire_cell_lock(&lock)?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "an unlocked cell must acquire without waiting: {elapsed:?}"
+        );
+        let _ = unpark_tx.send(());
+        parking
+            .join()
+            .map_err(|_| value_error("spawn-guard thread panicked"))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cell_lock_reports_a_real_holder_within_bounded_time() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("cell.lock");
+        let lock = open_cell_lock(&path)?;
+        let holder = open_cell_lock(&path)?;
+        holder.file().lock()?;
+        let started = Instant::now();
+        let outcome = try_acquire_cell_lock(&lock);
+        let elapsed = started.elapsed();
+        let Err(error) = outcome else {
+            return Err(value_error(
+                "a genuinely locked cell must refuse acquisition",
+            ));
+        };
+        assert!(
+            error.to_string().contains("this cell is already running"),
+            "unexpected error for a real holder: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a real holder must be reported promptly: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cell_lock_recovers_when_a_transient_holder_releases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("cell.lock");
+        let lock = open_cell_lock(&path)?;
+        let holder = open_cell_lock(&path)?;
+        holder.file().lock()?;
+        // Simulate an in-flight sibling fork()/fdexec(): the main thread
+        // arms the release before it starts waiting, the releaser honors it
+        // after a 5 millisecond settle, and the generous 20 x 10 millisecond
+        // tail keeps the retry loop flake-free under loaded CI.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            if release_rx.recv().is_ok() {
+                drop(holder);
+            }
+        });
+        release_tx
+            .send(())
+            .map_err(|_| value_error("releaser thread lost its release signal"))?;
+        let started = Instant::now();
+        try_acquire_cell_lock_with_retries(&lock, 20, Duration::from_millis(10))?;
+        let elapsed = started.elapsed();
+        releaser
+            .join()
+            .map_err(|_| value_error("releaser thread panicked"))?;
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a transient holder must be waited out, not reported: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cell_lock_waits_for_inflight_spawn_barrier_before_refusing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("cell.lock");
+        let lock = open_cell_lock(&path)?;
+        let holder = open_cell_lock(&path)?;
+        holder.file().lock()?;
+        // Simulate one sibling spawn inside its fork()/execve() window: it
+        // holds the in-flight spawn barrier and the transient lock copy,
+        // signals the main thread, outlasts the 50 millisecond phantom tail,
+        // then closes the transient copy BEFORE leaving the spawn window.
+        let (inside_tx, inside_rx) = mpsc::channel::<()>();
+        let spawn_window = thread::spawn(move || {
+            let guard = hold_inflight_spawn_guard();
+            let _ = inside_tx.send(());
+            thread::sleep(Duration::from_millis(80));
+            drop(holder);
+            drop(guard);
+        });
+        inside_rx
+            .recv()
+            .map_err(|_| value_error("spawn window thread lost its inside signal"))?;
+        // Zero tail retries: only the drain barrier, held across `try_lock`,
+        // can admit this acquire once the simulated spawn releases it.
+        try_acquire_cell_lock_with_retries(&lock, 0, Duration::ZERO)?;
+        spawn_window
+            .join()
+            .map_err(|_| value_error("spawn window thread panicked"))?;
         Ok(())
     }
 }

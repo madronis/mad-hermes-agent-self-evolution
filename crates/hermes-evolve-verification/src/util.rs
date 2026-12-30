@@ -115,11 +115,79 @@ pub(crate) fn retry_transient<T>(mut op: impl FnMut() -> std::io::Result<T>) -> 
     }
 }
 
+/// Shared guard held across each subprocess spawn's `fork()`/`execve()` window.
+///
+/// A spawn briefly duplicates every open file description into the child,
+/// including `O_CLOEXEC` lock descriptors owned by sibling threads, and those
+/// duplicates close only when the child reaches `execve()`. Spawns hold this
+/// guard in shared mode so [`drain_inflight_spawns`] can wait for every
+/// in-flight spawn in this process before a `try_lock` failure is trusted as
+/// a real lock holder.
+#[cfg(unix)]
+static INFLIGHT_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Hold the shared in-flight spawn guard for one spawn attempt.
+///
+/// Also exposed to tests, which pin the barrier from sibling threads
+/// without `unsafe`.
+#[cfg(unix)]
+pub(crate) fn hold_inflight_spawn_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    INFLIGHT_SPAWN
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Exclusive in-flight-spawn barrier returned by [`drain_inflight_spawns`].
+///
+/// Holding the wrapped write guard is the entire purpose: it keeps every
+/// sibling spawn of this process from starting until it drops, so the
+/// wrapped guard itself is never read.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) struct InflightSpawnDrain(std::sync::RwLockWriteGuard<'static, ()>);
+
+/// No-op in-flight-spawn barrier for platforms without Unix fork inheritance.
+#[cfg(not(unix))]
+pub(crate) struct InflightSpawnDrain;
+
+/// Wait for every in-flight subprocess spawn in this process to pass
+/// `execve()` and return the exclusive drain guard.
+///
+/// Taking the guard in exclusive mode blocks until no spawn is inside its
+/// `fork()`/`execve()` window, so any transient copy of a lock descriptor
+/// still held by a sibling thread's child is closed when this returns, and
+/// no new spawn can start while the guard stays held. Hold it across the
+/// `try_lock` whose failure is being judged and drop it before sleeping. On
+/// platforms without Unix fork inheritance the guard is a no-op.
+pub(crate) fn drain_inflight_spawns() -> InflightSpawnDrain {
+    #[cfg(unix)]
+    {
+        InflightSpawnDrain(
+            INFLIGHT_SPAWN
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        InflightSpawnDrain
+    }
+}
+
 /// Spawn a subprocess, retrying transient OS errors with bounded exponential backoff.
+///
+/// Each attempt holds the shared in-flight spawn guard only across the
+/// `spawn()` call itself, never across a retry sleep, so concurrent spawns
+/// cannot overlap a sibling thread's `try_lock` decision with a phantom
+/// descriptor copy.
 pub(crate) fn spawn_with_transient_retry(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
-    retry_transient(|| command.spawn())
+    retry_transient(|| {
+        #[cfg(unix)]
+        let _guard = hold_inflight_spawn_guard();
+        command.spawn()
+    })
 }
 
 /// Spawn a named thread, retaining its one-shot closure across transient spawn failures.
@@ -250,11 +318,18 @@ pub(crate) fn retry_transient_until<T>(
 }
 
 /// Spawn a subprocess, retrying transient OS errors until `deadline`.
+///
+/// Like [`spawn_with_transient_retry`], each attempt holds the shared
+/// in-flight spawn guard only across the `spawn()` call itself.
 pub(crate) fn spawn_with_transient_retry_until(
     command: &mut std::process::Command,
     deadline: std::time::Instant,
 ) -> std::io::Result<std::process::Child> {
-    retry_transient_until(deadline, || command.spawn())
+    retry_transient_until(deadline, || {
+        #[cfg(unix)]
+        let _guard = hold_inflight_spawn_guard();
+        command.spawn()
+    })
 }
 
 /// Spawn a named thread, retaining its one-shot closure across transient
